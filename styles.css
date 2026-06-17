@@ -227,6 +227,57 @@ dd {
   overflow-x: auto;
 }
 
+.sample-chart {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(86px, 1fr));
+  align-items: end;
+  gap: 12px;
+  min-height: 190px;
+  margin-bottom: 18px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f9fbfb;
+}
+
+.sample-bar-item {
+  display: grid;
+  grid-template-rows: 132px auto auto;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sample-bar-track {
+  display: flex;
+  align-items: end;
+  min-height: 132px;
+  border-radius: 6px;
+  background: #e5eeec;
+  overflow: hidden;
+}
+
+.sample-bar {
+  width: 100%;
+  background: var(--accent);
+}
+
+.sample-bar-label,
+.sample-bar-value {
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+.sample-bar-label {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 800;
+}
+
+.sample-bar-value {
+  font-size: 0.86rem;
+  font-weight: 800;
+}
+
 .table-wrap + pre {
   margin-top: 16px;
 }

@@ -69,6 +69,12 @@ def _duration_label(start: datetime | None, end: datetime | None) -> str | None:
     return f"{minutes}m"
 
 
+def _format_hz(value: float) -> str:
+    if value.is_integer():
+        return f"{int(value)} Hz"
+    return f"{value:.2f} Hz"
+
+
 def _infer_rate(sample_rate: int) -> float | None:
     """Best-effort Axivity CWA rate hint from the AX sample-rate field."""
     if sample_rate == 0:
@@ -104,20 +110,41 @@ def _parse_cwa_metadata(block: bytes, metadata_block_count: int) -> tuple[list[d
     return fields, annotation
 
 
-def _net_ticks_to_datetime(value: str) -> str | None:
+def _net_ticks_to_datetime(value: str) -> datetime | None:
     try:
         ticks = int(value)
     except ValueError:
         return None
+    if ticks <= 0:
+        return None
     try:
-        dt = datetime(1, 1, 1) + timedelta(microseconds=ticks / 10)
+        return datetime(1, 1, 1) + timedelta(microseconds=ticks / 10)
     except OverflowError:
         return None
-    return dt.isoformat(sep=" ")
 
 
-def _parse_gt3x_info(text: str) -> list[dict]:
+def _samples_by_day_from_range(start: datetime | None, end: datetime | None, sample_rate: float | None) -> list[dict]:
+    if not start or not end or not sample_rate or end <= start:
+        return []
+
+    rows = []
+    current = start
+    while current < end:
+        next_midnight = datetime.combine(current.date() + timedelta(days=1), datetime.min.time())
+        segment_end = min(end, next_midnight)
+        seconds = (segment_end - current).total_seconds()
+        rows.append({
+            "date": current.date().isoformat(),
+            "samples": round(seconds * sample_rate),
+            "blocks": "estimated",
+        })
+        current = segment_end
+    return rows
+
+
+def _parse_gt3x_info(text: str) -> tuple[list[dict], dict[str, datetime]]:
     fields = []
+    datetimes = {}
     for line in text.replace("\r\n", "\n").split("\n"):
         if ":" not in line:
             continue
@@ -128,9 +155,12 @@ def _parse_gt3x_info(text: str) -> list[dict]:
             continue
         converted = _net_ticks_to_datetime(value)
         if converted and ("date" in key.lower() or "time" in key.lower()):
-            value = f"{converted} ({value} ticks)"
+            datetimes[key] = converted
+            value = f"{converted.isoformat(sep=' ')} ({value} ticks)"
+        elif value == "0" and ("date" in key.lower() or "time" in key.lower()):
+            value = "Not set (0 ticks)"
         fields.append({"section": "GT3X info.txt", "label": key, "value": value})
-    return fields
+    return fields, datetimes
 
 
 def _analyze_cwa(file_name: str, data: bytes) -> dict:
@@ -212,7 +242,12 @@ def _analyze_cwa(file_name: str, data: bytes) -> dict:
     if min_time and max_time and estimated_samples:
         seconds = (max_time - min_time).total_seconds()
         if seconds > 0:
-            sample_rate_hints.append(f"{estimated_samples / seconds:g} Hz estimated from samples/time span")
+            estimated_rate = estimated_samples / seconds
+            sample_rate_hints.append(f"{_format_hz(estimated_rate)} estimated from samples/time span")
+        else:
+            estimated_rate = None
+    else:
+        estimated_rate = None
 
     sample_rows = [
         {
@@ -241,6 +276,7 @@ def _analyze_cwa(file_name: str, data: bytes) -> dict:
             "metadata_sectors": metadata_sector_count,
             "data_blocks": data_blocks,
             "estimated_samples": estimated_samples,
+            "sample_rate": _format_hz(estimated_rate) if estimated_rate else None,
             "sample_rate_hints": sample_rate_hints,
             "min_time": min_time.isoformat(sep=" ") if min_time else None,
             "max_time": max_time.isoformat(sep=" ") if max_time else None,
@@ -255,14 +291,15 @@ def _analyze_cwa(file_name: str, data: bytes) -> dict:
 
 def _analyze_gt3x(file_name: str, data: bytes) -> dict:
     warnings = [
-        "GT3X support is archive-level only in this browser build; it does not decode ActiGraph activity samples yet."
+        "GT3X sample counts are estimated from header times and sample rate; log.bin is not decoded in this browser build."
     ]
     header_text = "No GT3X archive contents could be read."
+    header_fields = []
+    header_datetimes = {}
     try:
         with ZipFile(BytesIO(data)) as archive:
             infos = archive.infolist()
             names = [info.filename for info in infos]
-            header_fields = []
             rows = [
                 f"{info.filename}\t{info.file_size} bytes"
                 for info in sorted(infos, key=lambda item: item.filename)
@@ -278,14 +315,26 @@ def _analyze_gt3x(file_name: str, data: bytes) -> dict:
                 header_text += "\n\nLikely metadata files:\n" + "\n".join(likely_metadata)
             if "info.txt" in names:
                 info_text = archive.read("info.txt").decode("utf-8", errors="replace")
-                header_fields = _parse_gt3x_info(info_text)
+                header_fields, header_datetimes = _parse_gt3x_info(info_text)
                 header_text += "\n\nParsed info.txt:\n"
                 header_text += "\n".join(f"{field['label']}: {field['value']}" for field in header_fields)
     except BadZipFile:
         warnings.append("The file extension suggests GT3X, but the file is not a readable ZIP archive.")
-        header_fields = []
 
     header_lookup = {field["label"]: field["value"] for field in header_fields}
+    start_time = header_datetimes.get("Start Date")
+    end_label = header_lookup.get("Stop Date")
+    if not header_datetimes.get("Stop Date"):
+        end_label = header_lookup.get("Last Sample Time")
+    end_time = header_datetimes.get("Stop Date") or header_datetimes.get("Last Sample Time")
+    sample_rate_value = None
+    try:
+        sample_rate_value = float(header_lookup["Sample Rate"])
+    except (KeyError, TypeError, ValueError):
+        sample_rate_value = None
+    sample_rate = _format_hz(sample_rate_value) if sample_rate_value else None
+    sample_rows = _samples_by_day_from_range(start_time, end_time, sample_rate_value)
+    estimated_samples = sum(row["samples"] for row in sample_rows) if sample_rows else None
     return {
         "summary": {
             "file_name": file_name,
@@ -293,13 +342,14 @@ def _analyze_gt3x(file_name: str, data: bytes) -> dict:
             "file_size": len(data),
             "blocks_scanned": None,
             "data_blocks": None,
-            "estimated_samples": None,
-            "sample_rate_hints": [f"{header_lookup['Sample Rate']} Hz"] if "Sample Rate" in header_lookup else [],
+            "estimated_samples": estimated_samples,
+            "sample_rate": sample_rate,
+            "sample_rate_hints": [sample_rate] if sample_rate else [],
             "min_time": header_lookup.get("Start Date"),
-            "max_time": header_lookup.get("Stop Date") or header_lookup.get("Last Sample Time"),
-            "duration": None,
+            "max_time": end_label,
+            "duration": _duration_label(start_time, end_time),
         },
-        "samples_by_day": [],
+        "samples_by_day": sample_rows,
         "header_fields": header_fields,
         "header_text": header_text,
         "warnings": warnings,
@@ -340,6 +390,7 @@ def analyze_file(file_name: str, data) -> dict:
                     "blocks_scanned": None,
                     "data_blocks": None,
                     "estimated_samples": None,
+                    "sample_rate": None,
                     "sample_rate_hints": [],
                     "min_time": None,
                     "max_time": None,

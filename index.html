@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Actigraphy File QC</title>
     <link rel="stylesheet" href="styles.css">
-    <script src="https://cdn.jsdelivr.net/pyodide/v0.28.0/full/pyodide.js"></script>
+    <script src="vendor/pyodide/pyodide.js"></script>
   </head>
   <body>
     <main class="app-shell">
@@ -45,13 +45,14 @@
         </section>
 
         <section class="panel" id="samples-panel" hidden>
+          <div class="sample-chart" id="sample-chart" hidden></div>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>Date</th>
                   <th>Estimated Samples</th>
-                  <th>Data Blocks</th>
+                  <th>Blocks / Method</th>
                 </tr>
               </thead>
               <tbody id="samples-table"></tbody>
@@ -99,7 +100,7 @@
       let analyzeFile;
 
       async function initPyodide() {
-        pyodide = await loadPyodide();
+        pyodide = await loadPyodide({ indexURL: "vendor/pyodide/" });
         const qcCode = await fetch("qc.py").then((response) => response.text());
         pyodide.FS.writeFile("/home/pyodide/qc.py", qcCode);
         await pyodide.runPythonAsync(`
@@ -156,6 +157,7 @@
         const fields = [
           ["File Type", summary.file_type || "Unknown"],
           ["File Size", formatBytes(summary.uploaded_file_size ?? summary.file_size)],
+          ["Sample Rate", summary.sample_rate || (summary.sample_rate_hints || [])[0] || "Not found"],
           ["Duration", summary.duration || "Not available"],
           ["Data Blocks", summary.data_blocks ?? "Not available"]
         ];
@@ -193,7 +195,7 @@
           ["Uploaded Size", formatBytes(summary.uploaded_file_size ?? summary.file_size)],
           ["Compression", summary.compression || "none"],
           ["Blocks Scanned", summary.blocks_scanned ?? "Not available"],
-          ["Sample Rate Hints", (summary.sample_rate_hints || []).join(", ") || "Not found"],
+          ["Sample Rate", summary.sample_rate || (summary.sample_rate_hints || []).join(", ") || "Not found"],
           ["Estimated Samples", summary.estimated_samples ?? "Not available"]
         ];
 
@@ -205,6 +207,7 @@
       }
 
       function renderSamples(rows) {
+        renderSampleChart(rows);
         const body = document.getElementById("samples-table");
         body.innerHTML = rows.length
           ? rows.map((row) => `
@@ -215,6 +218,31 @@
               </tr>
             `).join("")
           : `<tr><td colspan="3">No daily sample counts could be estimated.</td></tr>`;
+      }
+
+      function renderSampleChart(rows) {
+        const chart = document.getElementById("sample-chart");
+        if (!rows.length) {
+          chart.hidden = true;
+          chart.innerHTML = "";
+          return;
+        }
+
+        const maxSamples = Math.max(...rows.map((row) => Number(row.samples) || 0));
+        chart.innerHTML = rows.map((row) => {
+          const samples = Number(row.samples) || 0;
+          const height = maxSamples ? Math.max(4, Math.round((samples / maxSamples) * 100)) : 4;
+          return `
+            <div class="sample-bar-item">
+              <div class="sample-bar-track" aria-label="${escapeHtml(row.date)} ${escapeHtml(samples)} samples">
+                <div class="sample-bar" style="height: ${height}%"></div>
+              </div>
+              <div class="sample-bar-label">${escapeHtml(row.date)}</div>
+              <div class="sample-bar-value">${escapeHtml(samples.toLocaleString())}</div>
+            </div>
+          `;
+        }).join("");
+        chart.hidden = false;
       }
 
       function renderHeader(fields, headerText) {
