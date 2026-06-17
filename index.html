@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Actigraphy File QC</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="https://cdn.jsdelivr.net/pyodide/v0.28.0/full/pyodide.js"></script>
+  </head>
+  <body>
+    <main class="app-shell">
+      <section class="topbar">
+        <div>
+          <h1>Actigraphy File QC</h1>
+          <p>Browser-only checks for Axivity CWA files, with GT3X archive inspection.</p>
+        </div>
+        <div class="privacy-badge">Local only</div>
+      </section>
+
+      <section class="workspace">
+        <div class="upload-panel">
+          <label class="drop-zone" for="file-input" id="drop-zone">
+            <input id="file-input" type="file" accept=".cwa,.cwa.gz,.gt3x,.gt3x.gz,.zip,.gz">
+            <span class="drop-title">Choose or drop an activity file</span>
+            <span class="drop-detail">CWA and CWA.GZ are parsed in-browser. GT3X and GT3X.GZ support reports archive contents and available summary files.</span>
+          </label>
+
+          <div class="status-row">
+            <span id="runtime-status">Loading Python WASM runtime...</span>
+            <span id="file-status"></span>
+          </div>
+        </div>
+
+        <div class="summary-grid" id="summary-grid" hidden></div>
+
+        <div class="tabs" id="tabs" hidden>
+          <button class="tab-button active" data-tab="overview">Overview</button>
+          <button class="tab-button" data-tab="samples">Samples by Day</button>
+          <button class="tab-button" data-tab="header">Header</button>
+          <button class="tab-button" data-tab="warnings">Warnings</button>
+        </div>
+
+        <section class="panel" id="overview-panel" hidden>
+          <div id="overview-content"></div>
+        </section>
+
+        <section class="panel" id="samples-panel" hidden>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Estimated Samples</th>
+                  <th>Data Blocks</th>
+                </tr>
+              </thead>
+              <tbody id="samples-table"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel" id="header-panel" hidden>
+          <div class="table-wrap" id="header-fields-wrap" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th>Section</th>
+                  <th>Field</th>
+                  <th>Value</th>
+                </tr>
+              </thead>
+              <tbody id="header-fields-table"></tbody>
+            </table>
+          </div>
+          <pre id="header-output"></pre>
+        </section>
+
+        <section class="panel" id="warnings-panel" hidden>
+          <ul id="warnings-list"></ul>
+        </section>
+      </section>
+    </main>
+
+    <script type="module">
+      const runtimeStatus = document.getElementById("runtime-status");
+      const fileStatus = document.getElementById("file-status");
+      const fileInput = document.getElementById("file-input");
+      const dropZone = document.getElementById("drop-zone");
+      const summaryGrid = document.getElementById("summary-grid");
+      const tabs = document.getElementById("tabs");
+      const panels = {
+        overview: document.getElementById("overview-panel"),
+        samples: document.getElementById("samples-panel"),
+        header: document.getElementById("header-panel"),
+        warnings: document.getElementById("warnings-panel")
+      };
+
+      let pyodide;
+      let analyzeFile;
+
+      async function initPyodide() {
+        pyodide = await loadPyodide();
+        const qcCode = await fetch("qc.py").then((response) => response.text());
+        pyodide.FS.writeFile("/home/pyodide/qc.py", qcCode);
+        await pyodide.runPythonAsync(`
+          import sys
+          sys.path.insert(0, "/home/pyodide")
+          from qc import analyze_file
+        `);
+        analyzeFile = pyodide.globals.get("analyze_file");
+        runtimeStatus.textContent = "Python WASM runtime ready";
+      }
+
+      const runtimeReady = initPyodide().catch((error) => {
+        runtimeStatus.textContent = "Could not load Python WASM runtime";
+        console.error(error);
+      });
+
+      function showTab(name) {
+        document.querySelectorAll(".tab-button").forEach((button) => {
+          button.classList.toggle("active", button.dataset.tab === name);
+        });
+        Object.entries(panels).forEach(([key, panel]) => {
+          panel.hidden = key !== name;
+        });
+      }
+
+      tabs.addEventListener("click", (event) => {
+        const button = event.target.closest(".tab-button");
+        if (button) showTab(button.dataset.tab);
+      });
+
+      function setBusy(isBusy) {
+        fileInput.disabled = isBusy;
+        dropZone.classList.toggle("busy", isBusy);
+      }
+
+      function formatBytes(bytes) {
+        if (!bytes) return "0 B";
+        const units = ["B", "KB", "MB", "GB"];
+        const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+        return `${(bytes / Math.pow(1024, index)).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+      }
+
+      function escapeHtml(value) {
+        return String(value ?? "").replace(/[&<>"']/g, (char) => ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;"
+        }[char]));
+      }
+
+      function renderSummary(summary) {
+        const fields = [
+          ["File Type", summary.file_type || "Unknown"],
+          ["File Size", formatBytes(summary.uploaded_file_size ?? summary.file_size)],
+          ["Duration", summary.duration || "Not available"],
+          ["Data Blocks", summary.data_blocks ?? "Not available"]
+        ];
+
+        const timeCard = `
+          <div class="summary-card summary-card-wide">
+            <div class="time-pair">
+              <div>
+                <div class="summary-label">Start Time</div>
+                <div class="summary-value">${escapeHtml(summary.min_time || "Not found")}</div>
+              </div>
+              <div>
+                <div class="summary-label">End Time</div>
+                <div class="summary-value">${escapeHtml(summary.max_time || "Not found")}</div>
+              </div>
+            </div>
+          </div>
+        `;
+
+        summaryGrid.innerHTML = timeCard + fields.map(([label, value]) => `
+          <div class="summary-card">
+            <div class="summary-label">${escapeHtml(label)}</div>
+            <div class="summary-value">${escapeHtml(value)}</div>
+          </div>
+        `).join("");
+        summaryGrid.hidden = false;
+      }
+
+      function renderOverview(result) {
+        const summary = result.summary;
+        const rows = [
+          ["Name", summary.file_name],
+          ["Type", summary.file_type],
+          ["Size", formatBytes(summary.file_size)],
+          ["Uploaded Size", formatBytes(summary.uploaded_file_size ?? summary.file_size)],
+          ["Compression", summary.compression || "none"],
+          ["Blocks Scanned", summary.blocks_scanned ?? "Not available"],
+          ["Sample Rate Hints", (summary.sample_rate_hints || []).join(", ") || "Not found"],
+          ["Estimated Samples", summary.estimated_samples ?? "Not available"]
+        ];
+
+        document.getElementById("overview-content").innerHTML = `
+          <dl class="details-list">
+            ${rows.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join("")}
+          </dl>
+        `;
+      }
+
+      function renderSamples(rows) {
+        const body = document.getElementById("samples-table");
+        body.innerHTML = rows.length
+          ? rows.map((row) => `
+              <tr>
+                <td>${escapeHtml(row.date)}</td>
+                <td>${escapeHtml(row.samples)}</td>
+                <td>${escapeHtml(row.blocks)}</td>
+              </tr>
+            `).join("")
+          : `<tr><td colspan="3">No daily sample counts could be estimated.</td></tr>`;
+      }
+
+      function renderHeader(fields, headerText) {
+        const wrap = document.getElementById("header-fields-wrap");
+        const table = document.getElementById("header-fields-table");
+        if (fields && fields.length) {
+          table.innerHTML = fields.map((field) => `
+            <tr>
+              <td>${escapeHtml(field.section)}</td>
+              <td>${escapeHtml(field.label)}</td>
+              <td>${escapeHtml(field.value)}</td>
+            </tr>
+          `).join("");
+          wrap.hidden = false;
+        } else {
+          table.innerHTML = "";
+          wrap.hidden = true;
+        }
+        document.getElementById("header-output").textContent = headerText || "No header text was found.";
+      }
+
+      function renderWarnings(warnings) {
+        const list = document.getElementById("warnings-list");
+        list.innerHTML = warnings.length
+          ? warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")
+          : "<li>No obvious issues found in the cursory checks.</li>";
+      }
+
+      async function analyzeSelectedFile(file) {
+        if (!file) return;
+        await runtimeReady;
+        if (!analyzeFile) return;
+
+        setBusy(true);
+        fileStatus.textContent = `${file.name} (${formatBytes(file.size)})`;
+        runtimeStatus.textContent = "Reading local file...";
+
+        try {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          runtimeStatus.textContent = "Running QC in Python WASM...";
+          const resultProxy = analyzeFile(file.name, bytes);
+          const result = resultProxy.toJs({ dict_converter: Object.fromEntries });
+          resultProxy.destroy();
+
+          renderSummary(result.summary);
+          renderOverview(result);
+          renderSamples(result.samples_by_day || []);
+          renderHeader(result.header_fields || [], result.header_text);
+          renderWarnings(result.warnings || []);
+
+          tabs.hidden = false;
+          showTab("overview");
+          runtimeStatus.textContent = "QC complete";
+        } catch (error) {
+          runtimeStatus.textContent = "QC failed";
+          console.error(error);
+          renderWarnings([error.message || String(error)]);
+          tabs.hidden = false;
+          summaryGrid.hidden = true;
+          showTab("warnings");
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      fileInput.addEventListener("change", (event) => {
+        analyzeSelectedFile(event.target.files[0]);
+      });
+
+      ["dragenter", "dragover"].forEach((eventName) => {
+        dropZone.addEventListener(eventName, (event) => {
+          event.preventDefault();
+          dropZone.classList.add("dragging");
+        });
+      });
+
+      ["dragleave", "drop"].forEach((eventName) => {
+        dropZone.addEventListener(eventName, (event) => {
+          event.preventDefault();
+          dropZone.classList.remove("dragging");
+        });
+      });
+
+      dropZone.addEventListener("drop", (event) => {
+        analyzeSelectedFile(event.dataTransfer.files[0]);
+      });
+    </script>
+  </body>
+</html>
